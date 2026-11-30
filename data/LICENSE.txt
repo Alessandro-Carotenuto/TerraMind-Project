@@ -1,0 +1,8 @@
+This SNOWED dataset contains data from the following products.
+1. Copernicus Sentinel data 2015-2023 for Sentinel data
+2. NOAA Continually Updated Shoreline Product (CUSP)
+
+More information about terms and conditions for the use of these products can be
+found, respectively:
+1. https://scihub.copernicus.eu/twiki/do/view/SciHubWebPortal/TermsConditions
+2. https://shoreline.noaa.gov/data/datasheets/cusp.html

@@ -1,0 +1,6 @@
+/data/SNOWED/
+/.env
+/keys.env
+/runs/
+__pycache__/
+*.egg-info/
