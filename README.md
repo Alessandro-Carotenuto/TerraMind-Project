@@ -9,11 +9,11 @@ non ha ancora la stessa versione, il notebook può usare la copia dei
 soli helper e del manifest inclusa nel file.
 
 La prova principale confronta tre loss per TerraMind Base e U-Net:
-Dice, cross-entropy e 50% cross-entropy + 50% Dice. Usa gli stessi cinque
-seed casuali salvati in `seeds.json`, gli split geografici SNOWED e 50
-epoche per ognuno dei 15 run. Sceglie epoca, seed e loss sulla validation
-per IoU acqua. Poi valuta tutti i checkpoint e ricalcola TerraMind
-zero-shot (seed 42), NDWI e MNDWI sullo stesso test geografico.
+Dice, cross-entropy e 50% cross-entropy + 50% Dice. Usa un solo seed
+casuale condiviso, salvato in `seed.json`, e 50 epoche per loss.
+Sceglie l'epoca di ogni prova e la loss migliore tramite l'IoU acqua
+sulla validation. Poi valuta i tre checkpoint e ricalcola TerraMind
+zero-shot con lo stesso seed, NDWI e MNDWI sullo stesso test geografico.
 
 Gli output includono `validation_runs.csv`, `selection.json`,
 `test_runs.csv`, `test_summary.csv` e `paired_loss_differences.csv`.

@@ -8,7 +8,6 @@ import random
 from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
-from statistics import mean, stdev
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -24,24 +23,24 @@ from .validate_baselines import evaluate_baselines
 
 
 LOSSES = ("dice", "ce", "ce_dice")
-SEED_COUNT = 5
 SPLIT_COUNTS = {"train": 3034, "validation": 650, "test": 650}
 SCORES = ("iou_water", "miou", "iou_water_group_mean")
+PROTOCOL = 2
 
 
-def get_seeds(output, supplied):
-    path = output / "seeds.json"
+def get_seed(output, supplied):
+    path = output / "seed.json"
     if path.exists():
-        seeds = read_json(path)
-        if supplied is not None and list(supplied) != seeds:
-            raise ValueError("I seed richiesti non coincidono con quelli già salvati.")
+        seed = read_json(path)
+        if supplied is not None and supplied != seed:
+            raise ValueError("Il seed richiesto non coincide con quello salvato.")
     else:
-        seeds = list(supplied) if supplied is not None else random.SystemRandom().sample(range(1, 2**31), SEED_COUNT)
-    if len(seeds) != SEED_COUNT or len(set(seeds)) != SEED_COUNT or any(not 0 < seed < 2**31 for seed in seeds):
-        raise ValueError("Servono cinque seed distinti tra 1 e 2**31 − 1.")
+        seed = supplied if supplied is not None else random.SystemRandom().randrange(1, 2**31)
+    if type(seed) is not int or not 0 < seed < 2**31:
+        raise ValueError("Il seed deve essere un intero tra 1 e 2**31 − 1.")
     if not path.exists():
-        save_json(path, seeds)
-    return seeds
+        save_json(path, seed)
+    return seed
 
 
 def validate_split(rows):
@@ -56,50 +55,48 @@ def validate_split(rows):
 
 def best_on_validation(results):
     # Stable tie-breaking within equal unrounded scores.
-    return min(results, key=lambda row: (-row["iou_water"], LOSSES.index(row["loss"]), row["seed"]))
+    return min(results, key=lambda row: (-row["iou_water"], LOSSES.index(row["loss"])))
 
 
-def train_all(args, root, splits, seeds, device, dtype, workers, deadline):
+def train_all(args, root, splits, seed, device, dtype, workers, deadline):
     results = []
-    for seed in seeds:
-        for loss in LOSSES:
-            run = args.output_dir / "training" / f"{loss}-{seed}"
-            run.mkdir(parents=True, exist_ok=True)
-            marker = run / "completed.json"
-            if marker.exists():
-                result = read_json(marker)
-            else:
-                if perf_counter() >= deadline:
-                    return None
-                gc.collect()
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
-                print(f"Training {loss} · seed {seed} · {len(results) + 1}/15", flush=True)
-                options = SimpleNamespace(
-                    output_dir=run, seed=seed, epochs=args.epochs, patience=args.epochs, batch=args.batch,
-                )
-                result = run_experiment(
-                    UNET_RUN, root, splits["train"], splits["validation"], options, device, dtype, workers,
-                    loss_kind=loss, deadline=deadline,
-                )
-                if result is None:
-                    return None
-                result = {
-                    "loss": loss, "seed": seed, **result,
-                    "checkpoint": (run / UNET_RUN / "best.pt").relative_to(args.output_dir).as_posix(),
-                }
-                save_json(marker, result)
-            if not (args.output_dir / result["checkpoint"]).is_file():
-                raise FileNotFoundError(result["checkpoint"])
-            # Completed runs retain the best checkpoint. Only active optimizer states are needed for resume.
-            (run / UNET_RUN / "last.pt").unlink(missing_ok=True)
-            results.append(result)
-            write_csv(args.output_dir / "validation_runs.csv", results)
+    for loss in LOSSES:
+        run = args.output_dir / "training" / f"{loss}-{seed}"
+        run.mkdir(parents=True, exist_ok=True)
+        marker = run / "completed.json"
+        if marker.exists():
+            result = read_json(marker)
+        else:
+            if perf_counter() >= deadline:
+                return None
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            print(f"Training {loss} · seed {seed} · {len(results) + 1}/{len(LOSSES)}", flush=True)
+            options = SimpleNamespace(
+                output_dir=run, seed=seed, epochs=args.epochs, patience=args.epochs, batch=args.batch,
+            )
+            result = run_experiment(
+                UNET_RUN, root, splits["train"], splits["validation"], options, device, dtype, workers,
+                loss_kind=loss, deadline=deadline,
+            )
+            if result is None:
+                return None
+            result = {
+                "loss": loss, "seed": seed, **result,
+                "checkpoint": (run / UNET_RUN / "best.pt").relative_to(args.output_dir).as_posix(),
+            }
+            save_json(marker, result)
+        if not (args.output_dir / result["checkpoint"]).is_file():
+            raise FileNotFoundError(result["checkpoint"])
+        # Completed runs retain the best checkpoint. Only active optimizer states are needed for resume.
+        (run / UNET_RUN / "last.pt").unlink(missing_ok=True)
+        results.append(result)
+        write_csv(args.output_dir / "validation_runs.csv", results)
     return results
 
 
-def evaluate_all(args, root, rows, results, selected, device, dtype, workers, deadline):
-    chosen_pairs = {(row["loss"], row["seed"]) for row in selected.values()}
+def evaluate_all(args, root, rows, results, device, dtype, workers, deadline):
     ordinary = make_loader(root, rows, args.batch, workers, device)
     groups = {row["sample_id"]: row["geographic_group"] for row in rows}
     examples = pick_examples(rows)
@@ -109,9 +106,8 @@ def evaluate_all(args, root, rows, results, selected, device, dtype, workers, de
         folder = args.output_dir / "test" / f"{loss}-{seed}"
         folder.mkdir(parents=True, exist_ok=True)
         cached = folder / "scores.json"
-        previews = ({sample_id: folder / f"{sample_id}.npy" for sample_id in examples}
-                    if (loss, seed) in chosen_pairs else None)
-        if not cached.exists() or (previews and not all(path.is_file() for path in previews.values())):
+        previews = {sample_id: folder / f"{sample_id}.npy" for sample_id in examples}
+        if not cached.exists() or not all(path.is_file() for path in previews.values()):
             if perf_counter() >= deadline:
                 return None
             print(f"Test {loss} · seed {seed}", flush=True)
@@ -129,32 +125,29 @@ def evaluate_all(args, root, rows, results, selected, device, dtype, workers, de
     return table
 
 
-def summarize_test(output, results, selection, baselines):
+def summarize_test(output, results, by_loss, baselines, seed):
     summary = []
-    for loss in LOSSES:
-        runs = [row for row in results if row["loss"] == loss]
-        chosen = next(row for row in runs if row["seed"] == selection[loss]["seed"])
-        row = {"method": loss, "n_seeds": len(runs), "selected_seed": chosen["seed"]}
-        for key in SCORES:
-            values = [result[key] for result in runs]
-            row.update({f"{key}_mean": mean(values), f"{key}_sd": stdev(values), f"{key}_selected": chosen[key]})
-        summary.append(row)
+    for result in results:
+        loss = result["loss"]
+        summary.append({
+            "method": loss, "seed": result["seed"], "epoch": result["epoch"],
+            "validation_iou_water": by_loss[loss]["iou_water"], **{key: result[key] for key in SCORES},
+        })
     for result in baselines:
-        row = {"method": result["method"], "n_seeds": 1, "selected_seed": None}
-        for key in SCORES:
-            score = float(result[key])
-            row.update({f"{key}_mean": score, f"{key}_sd": None, f"{key}_selected": None})
-        summary.append(row)
+        summary.append({
+            "method": result["method"], "seed": seed if result["method"] == "terramind" else None,
+            "epoch": None, "validation_iou_water": None, **{key: result[key] for key in SCORES},
+        })
     write_csv(output / "test_summary.csv", summary)
 
-    paired = []
-    for seed in sorted({row["seed"] for row in results}):
-        by_loss = {row["loss"]: row for row in results if row["seed"] == seed}
-        for loss in ("ce", "ce_dice"):
-            paired.append({
-                "seed": seed, "loss": loss, "reference": "dice",
-                **{f"delta_{key}": by_loss[loss][key] - by_loss["dice"][key] for key in SCORES},
-            })
+    test_by_loss = {row["loss"]: row for row in results}
+    paired = [
+        {
+            "seed": seed, "loss": loss, "reference": "dice",
+            **{f"delta_{key}": test_by_loss[loss][key] - test_by_loss["dice"][key] for key in SCORES},
+        }
+        for loss in ("ce", "ce_dice")
+    ]
     write_csv(output / "paired_loss_differences.csv", paired)
 
 
@@ -164,7 +157,7 @@ def main(argv=None):
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--seeds", type=int, nargs=SEED_COUNT)
+    parser.add_argument("--seed", type=int, help="Seed condiviso; se omesso, viene sorteggiato al primo run")
     parser.add_argument("--batch", type=int, choices=(1, 2, 4, 8), default=2)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--precision", choices=("auto", "fp32"), default="auto")
@@ -183,10 +176,14 @@ def main(argv=None):
     splits = validate_split(read_manifest(args.manifest))
     workers = args.workers if args.data_root.is_dir() else 0
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    seeds = get_seeds(args.output_dir, args.seeds)
-    print(f"Seed training: {seeds}. Epoche per prova: {args.epochs}. Device: {device}.", flush=True)
+    config_path = args.output_dir / "experiment.json"
+    saved_config = read_json(config_path) if config_path.exists() else None
+    if saved_config is not None and saved_config.get("protocol") != PROTOCOL:
+        raise ValueError("La cartella contiene un altro protocollo. Scegli una nuova cartella.")
+    seed = get_seed(args.output_dir, args.seed)
+    print(f"Seed condiviso: {seed}. Epoche per prova: {args.epochs}. Device: {device}.", flush=True)
     config = {
-        "protocol": 1, "epochs": args.epochs, "seeds": seeds, "losses": list(LOSSES),
+        "protocol": PROTOCOL, "epochs": args.epochs, "seed": seed, "losses": list(LOSSES),
         "size": MODEL_SIZE, "lr": UNET_LR, "batch": args.batch, "effective_batch": EFFECTIVE_BATCH,
         "device": str(device), "precision": str(dtype or "float32"),
         "data_root": str(args.data_root.resolve()),
@@ -194,17 +191,16 @@ def main(argv=None):
         "packages": {key: version(key) for key in ("torch", "numpy", "terratorch", "segmentation-models-pytorch")},
         "checkpoint": weights_metadata(CHECKPOINTS[:1]),
     }
-    config_path = args.output_dir / "experiment.json"
-    if config_path.exists() and read_json(config_path) != config:
+    if saved_config is not None and saved_config != config:
         raise ValueError("Configurazione diversa. Usa una nuova cartella o ripristina quella salvata.")
     save_json(config_path, config)
 
     with open_dataset(args.data_root) as root:
-        trained = train_all(args, root, splits, seeds, device, dtype, workers, deadline)
+        trained = train_all(args, root, splits, seed, device, dtype, workers, deadline)
         if trained is None:
             print("Sessione sospesa al confine di un'epoca. Conserva results e rilancia il notebook.", flush=True)
             return
-        selected = {loss: best_on_validation([row for row in trained if row["loss"] == loss]) for loss in LOSSES}
+        selected = {row["loss"]: row for row in trained}
         selection = {"criterion": "global validation water IoU", "best_overall": best_on_validation(trained), "by_loss": selected}
         selection_path = args.output_dir / "selection.json"
         if selection_path.exists() and read_json(selection_path) != selection:
@@ -212,7 +208,7 @@ def main(argv=None):
         save_json(selection_path, selection)
         best = selection["best_overall"]
         print(f"Scelto sulla validation: {best['loss']}, seed {best['seed']}, IoU {best['iou_water']:.2%}", flush=True)
-        results = evaluate_all(args, root, splits["test"], trained, selected, device, dtype, workers, deadline)
+        results = evaluate_all(args, root, splits["test"], trained, device, dtype, workers, deadline)
         if results is None or perf_counter() >= deadline:
             print("Sessione sospesa. Conserva results e rilancia per completare il test.", flush=True)
             return
@@ -220,12 +216,12 @@ def main(argv=None):
             torch.cuda.empty_cache()
         baseline_results = evaluate_baselines(
             args.data_root, args.manifest, args.output_dir / "baselines",
-            split="test", device=str(device), seed=42, deadline=deadline,
+            split="test", device=str(device), seed=seed, deadline=deadline,
         )
         if baseline_results is None:
             print("Sessione sospesa durante le baseline. Conserva results e rilancia il notebook.", flush=True)
             return
-        summarize_test(args.output_dir, results, selected, baseline_results)
+        summarize_test(args.output_dir, results, selected, baseline_results, seed)
         comparison_images(args.output_dir, root, splits["test"], selected, best)
     print(f"Confronto finale: {args.output_dir / 'test_summary.csv'}", flush=True)
 

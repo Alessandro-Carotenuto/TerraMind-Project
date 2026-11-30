@@ -22,14 +22,15 @@ def main():
     intro = markdown("overview", """
         # TerraMind su SNOWED · esperimento principale
 
-        TerraMind Base e U-Net si addestrano per 50 epoche su 3.034 ritagli SNOWED.
-        I cinque seed casuali vengono salvati e riutilizzati per Dice, cross-entropy e la loro
-        media 50/50. Per ogni loss, l'IoU acqua sulla validation sceglie il checkpoint e il
-        seed. Il notebook salva anche la scelta migliore tra tutte le 15 prove prima del test.
+        TerraMind Base e U-Net si addestrano per 50 epoche su 3.034 ritagli SNOWED
+        per ciascuna loss: Dice, cross-entropy e 50% cross-entropy + 50% Dice.
+        Le tre prove condividono un solo seed, sorteggiato e salvato al primo avvio.
+        L'IoU acqua sulla validation sceglie l'epoca di ciascun modello e la loss
+        migliore prima di valutare il test.
 
         Sui 650 ritagli di test geografico confronta tutti i checkpoint, TerraMind zero-shot,
-        NDWI e MNDWI. Mostra media e deviazione standard, il risultato del seed scelto sulla
-        validation e le immagini di confronto. I ritagli sono tutti a 224 × 224 pixel.
+        NDWI e MNDWI. Mostra i risultati delle tre prove e le immagini di confronto.
+        I ritagli sono tutti a 224 × 224 pixel.
 
         Su Kaggle collega SNOWED v2, abilita GPU e Internet ed esegui l'unica cella.
         Quando arriva al limite di sessione, il notebook si ferma dopo un'epoca completa.
@@ -51,7 +52,7 @@ def main():
         from IPython.display import Image, Markdown, display
 
         EPOCHS = 50
-        SEEDS = None  # None: sorteggia 5 seed una volta e salva seeds.json
+        SEED = None  # None: sorteggia un seed al primo avvio e salva seed.json
         SESSION_HOURS = 5.0  # 0: esegui fino alla fine
         BATCH = 2  # batch effettivo 8 con accumulo
         DEVICE = "cuda"
@@ -60,7 +61,8 @@ def main():
 
         REPO_URL = "https://github.com/Alessandro-Carotenuto/TerraMind-Project.git"
         KAGGLE = Path("/kaggle/input").is_dir()
-        WORK = Path("/kaggle/working/terramind-main") if KAGGLE else Path.cwd().resolve() / "runs" / "main"
+        WORK = (Path("/kaggle/working/terramind-main-single-seed") if KAGGLE
+                else Path.cwd().resolve() / "runs" / "main-single-seed")
         OUTPUT = WORK / "results"
         WORK.mkdir(parents=True, exist_ok=True)
 
@@ -146,8 +148,8 @@ def main():
             "--output-dir", str(OUTPUT), "--epochs", str(EPOCHS), "--batch", str(BATCH),
             "--device", DEVICE, "--session-hours", str(SESSION_HOURS),
         ]
-        if SEEDS is not None:
-            command.extend(["--seeds", *map(str, SEEDS)])
+        if SEED is not None:
+            command.extend(["--seed", str(SEED)])
         run(*command)
 
         selection = OUTPUT / "selection.json"
@@ -159,19 +161,16 @@ def main():
             names = {{"dice": "Dice", "ce": "Cross-entropy", "ce_dice": "50% CE + 50% Dice",
                       "terramind": "TerraMind zero-shot", "ndwi": "NDWI", "mndwi": "MNDWI"}}
             def score(row, key):
-                average, deviation = row[key + "_mean"], row[key + "_sd"]
-                return f"{{float(average):.2%}} ± {{float(deviation):.2%}}" if deviation else f"{{float(average):.2%}}"
+                return f"{{float(row[key]):.2%}}" if row[key] else "—"
 
             rows = [
-                "| Metodo | Seed | IoU acqua test | mIoU test | IoU acqua per area | IoU test del seed scelto |",
+                "| Metodo | Epoca migliore | IoU acqua validation | IoU acqua test | mIoU test | IoU acqua test per area |",
                 "|:--|--:|--:|--:|--:|--:|",
             ]
             with summary.open(encoding="utf-8", newline="") as stream:
                 for row in csv.DictReader(stream):
-                    picked = row["iou_water_selected"]
-                    selected_score = f"{{float(picked):.2%}}" if picked else "—"
-                    values = [names[row["method"]], row["selected_seed"] or "—", score(row, "iou_water"),
-                              score(row, "miou"), score(row, "iou_water_group_mean"), selected_score]
+                    values = [names[row["method"]], row["epoch"] or "—", score(row, "validation_iou_water"),
+                              score(row, "iou_water"), score(row, "miou"), score(row, "iou_water_group_mean")]
                     rows.append("| " + " | ".join(values) + " |")
             display(Markdown("\\n".join(rows)))
             for image in sorted((OUTPUT / "figures").glob("comparison-*.png")):
